@@ -31,6 +31,11 @@ import com.opencapture.openinstacine.monitor.feed.rememberLiveFeedEffectsPlan
 import com.opencapture.openinstacine.monitor.session.LiveFaceDetector
 import com.opencapture.openinstacine.monitor.session.vocabularyPhase
 import kotlinx.coroutines.isActive
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.unit.dp
 
 /** The actual live adapter; native fixtures exercise its frame factories and discard owner. */
 internal fun monitorLiveFeedSource(sessionOwner: () -> PocketCameraSession): MonitorLiveFeedSource<LiveFaceDetector.Frame> =
@@ -137,6 +142,24 @@ fun LiveViewScreen(model: AppModel) {
             }, modifier = modifier, picture = picture)
         // Go live, its status, notices and warnings under the timecode block (top right); they
         // step aside while the zoom ruler is open.
+        val panoProgress by session.panoProgress.collectAsState()
+        if (session.hasGimbal && (status.isPhoto || panoProgress != null)) {
+            val feedTopDp = geometry.pictureContent.y.dp
+            val buttonTopDp = (feedTopDp - 48.dp).coerceAtLeast(52.dp)
+            androidx.compose.foundation.layout.Box(
+                modifier = androidx.compose.ui.Modifier
+                    .fillMaxSize()
+                    .padding(top = buttonTopDp),
+                contentAlignment = androidx.compose.ui.Alignment.TopCenter,
+            ) {
+                androidx.compose.material3.FilledTonalButton(
+                    onClick = { session.runPanoGrid() },
+                ) {
+                    androidx.compose.material3.Text(panoProgress ?: "24-Shot Pano")
+                }
+            }
+        }
+
         model.liveStream?.let { LiveStreamOverlay(it, hidden = chrome.session.zoomDialOpen) }
     }
 }

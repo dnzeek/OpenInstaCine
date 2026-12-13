@@ -122,6 +122,9 @@ import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 import java.util.Locale
@@ -262,6 +265,10 @@ class PocketCameraSession(
         val shared = control.state.value
         return shared.snapshot?.let { CorePresentation.apply(it, shared.pending, status) } ?: status
     }
+    private var panoJob: Job? = null
+    @Volatile private var lastCaptureError: Long = 0L
+    private val _panoProgress = MutableStateFlow<String?>(null)
+    val panoProgress: StateFlow<String?> = _panoProgress.asStateFlow()
     private var formatTable: Map<VideoFormat, Long> = emptyMap()
     private var lastReadout = CameraReadout()
     private val _nativeFormats = MutableStateFlow<List<com.opencapture.opencine.insta360.shell.CameraRecordFormat>>(emptyList())
@@ -1120,7 +1127,7 @@ class PocketCameraSession(
         }
     }
     private fun stopGimbalAngle() {
-        cancelProgrammedMove(); aimJob?.cancel()
+        cancelProgrammedMove(); aimJob?.cancel(); panoJob?.cancel(); _panoProgress?.value = null
         anglePollJob?.cancel(); anglePollJob = null; gimbalAngle = null
     }
     private fun sendGimbalAngle(target: GimbalWaypoint) {
@@ -1270,6 +1277,137 @@ class PocketCameraSession(
         runProgrammedMove()
     }
     fun cancelProgrammedMove() = programmedMove.cancel()
+    private data class PanoRowSpec(
+        val pitchDeg: Double,
+        val shotCount: Int,
+        val leftToRight: Boolean,
+        val panIncrementDeg: Double,
+    )
+
+    fun cancelPanoGrid() {
+        panoJob?.cancel()
+        panoJob = null
+        _panoProgress.value = null
+    }
+
+    fun runPanoGrid() {
+        if (panoJob?.isActive == true) {
+            cancelPanoGrid()
+            presentControlNote("Panorama cancelled")
+            return
+        }
+        if (!canSetGimbalConfiguration()) return
+        if (!_status.value.isPhoto) {
+            return presentControlNote("Switch to Photo mode before running Panorama.")
+        }
+
+        // Your exact 24-shot 5-row layout across the 292-degree physical arc [-57.0 .. +235.0]
+        val leftLimit = -57.0
+        val rightLimit = 235.0
+        val rows = listOf(
+            PanoRowSpec(pitchDeg =  72.0, shotCount = 2, leftToRight = true,  panIncrementDeg = 180.0),
+            PanoRowSpec(pitchDeg =  36.0, shotCount = 5, leftToRight = false, panIncrementDeg = 73.0),
+            PanoRowSpec(pitchDeg =   0.0, shotCount = 7, leftToRight = true,  panIncrementDeg = 48.7),
+            PanoRowSpec(pitchDeg = -36.0, shotCount = 5, leftToRight = false, panIncrementDeg = 73.0),
+            PanoRowSpec(pitchDeg = -60.0, shotCount = 5, leftToRight = true,  panIncrementDeg = 73.0),
+        )
+
+        val waypoints = buildList {
+            for (row in rows) {
+                val startYaw = if (row.leftToRight) leftLimit else rightLimit
+                val dir = if (row.leftToRight) 1.0 else -1.0
+                for (i in 0 until row.shotCount) {
+                    val yaw = (startYaw + i * row.panIncrementDeg * dir).coerceIn(leftLimit, rightLimit)
+                    add(GimbalWaypoint(yaw, row.pitchDeg, 1.0,-row.pitchDeg))
+                }
+            }
+        }
+
+        cancelProgrammedMove()
+        aimJob?.cancel()
+        if (motion.isHeld) endGimbalStick()
+
+        panoJob = scope.launch {
+            try {
+// Lock gimbal axes so yaw moves stay fixed relative to the handle
+                setGimbalMode(GimbalMode.TILT_LOCKED)
+                delay(500)
+
+                waypoints.forEachIndexed { index, target ->
+                    if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
+                    val label = "Pano ${index + 1}/${waypoints.size}"
+                    _panoProgress.value = label
+                    //presentControlNote(label)
+
+                    // 1. Send unclamped SET_ANGLE directly (wrapping >180 deg into [-180..180])
+                    val wrappedYaw = Math.IEEEremainder(target.yawDeg, 360.0)
+                    controls?.gimbalSetAngle(target.pitchDeg, wrappedYaw)
+                    if (index == 0) {
+                        delay(150)
+                        controls?.gimbalSetAngle(target.pitchDeg, wrappedYaw)
+                    }
+
+                    // 2. Wait until GET_ANGLE confirms arrival for 2 consecutive polls
+                    val maxTravelMs = if (index == 0) 4_000L else 2_500L
+                    val started = SystemClock.elapsedRealtime()
+                    var consecutiveHits = 0
+                    while (isActive && canSetGimbalConfiguration() && !motion.isHeld) {
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        if (elapsed > maxTravelMs) break
+                        val reading = gimbalAngle
+                        if (elapsed > 400 && reading != null && reading.second > started + 300 &&
+                            LunaMotionService.hasReached(reading.first, target)
+                        ) {
+                            consecutiveHits++
+                            if (consecutiveHits >= 2) break
+                        } else {
+                            consecutiveHits = 0
+                        }
+                        delay(50)
+                    }
+
+                    // 3. Settle motor vibrations before firing shutter
+                    delay(250)
+
+                    // 4. Fire photo shutter directly over controls and retry up to 3 times if camera is busy
+                    suspend fun fireOnePhoto(writeBufferMs: Long): Boolean {
+                        lastCaptureError = 0L
+                        val sent = controls?.takePhoto() ?: false
+                        if (!sent) return false
+                        _mediaCaptured.tryEmit(Unit)
+
+                        val readyStart = SystemClock.elapsedRealtime()
+                        while (isActive && canSetGimbalConfiguration() &&
+                            lastCaptureError == 0L &&
+                            SystemClock.elapsedRealtime() - readyStart < writeBufferMs
+                        ) {
+                            delay(100)
+                        }
+                        return lastCaptureError == 0L
+                    }
+
+                    // Shots 1-6 fit in fast RAM (1.6s); Shots 7-24 write directly to storage (2.8s)
+                    val bufferMs = if (index < 6) 1_600L else 2_800L
+                    var shotSucceeded = fireOnePhoto(bufferMs)
+                    var attempt = 1
+                    while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
+                        presentControlNote("Buffer busy — retry $attempt for shot ${index + 1}...")
+                        delay(3_200)
+                        //presentControlNote("Retrying shot ${index + 1}...")
+                        shotSucceeded = fireOnePhoto(3_000L)
+                        attempt++
+                    }
+                }
+                // Return gimbal to home position (0° pitch, 0° yaw) after Shot 24 completes
+                delay(300)
+                controls?.gimbalSetAngle(0.0, 0.0)
+                presentControlNote("Panorama complete (24 shots)")
+            } finally {
+                _panoProgress.value = null
+                panoJob = null
+            }
+        }
+    }
 
     // Focus and Deep Track.
     /** Last feed tap (elapsed ms, x, y) for the Deep Track double tap. */
@@ -1304,6 +1442,7 @@ class PocketCameraSession(
         when (notice) {
             is CameraNotice.Tracking -> if (tracking.ingest(notice) && !tracking.snapshot.active) trackingRequest = null
             is CameraNotice.CaptureStopped -> {
+                lastCaptureError = notice.errorCode
                 if (notice.errorCode != 0L) presentControlNote("Recording stopped by the camera (code ${notice.errorCode}).")
                 _mediaCaptured.tryEmit(Unit)
             }
