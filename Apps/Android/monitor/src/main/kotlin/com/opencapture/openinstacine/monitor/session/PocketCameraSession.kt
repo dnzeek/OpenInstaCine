@@ -267,8 +267,22 @@ class PocketCameraSession(
     }
     private var panoJob: Job? = null
     @Volatile private var lastCaptureError: Long = 0L
+    @Volatile private var lastPhotoSavingAt: Long = 0L
+    @Volatile private var lastPhotoIdleAt: Long = 0L
     private val _panoProgress = MutableStateFlow<String?>(null)
     val panoProgress: StateFlow<String?> = _panoProgress.asStateFlow()
+    enum class PanoBracketMode(val label: String, val evStops: List<Double>) {
+        SINGLE("Single", listOf(0.0)),
+        AEB_3("AEB 3", listOf(-2.0, 0.0, 2.0)),
+        AEB_5("AEB 5", listOf(-4.0, -2.0, 0.0, 2.0, 4.0)),
+    }
+
+    private val _panoBracketMode = MutableStateFlow(PanoBracketMode.SINGLE)
+    val panoBracketMode: StateFlow<PanoBracketMode> = _panoBracketMode.asStateFlow()
+
+    fun setPanoBracketMode(mode: PanoBracketMode) {
+        if (panoJob?.isActive != true) _panoBracketMode.value = mode
+    }
     private var formatTable: Map<VideoFormat, Long> = emptyMap()
     private var lastReadout = CameraReadout()
     private val _nativeFormats = MutableStateFlow<List<com.opencapture.opencine.insta360.shell.CameraRecordFormat>>(emptyList())
@@ -880,6 +894,11 @@ class PocketCameraSession(
         // ISO, shutter, WB and recording itself come from the shared control model; the readout keeps the REC timer.
         next = projectControls(next)
         val recording = readout.recording == true
+        when (readout.recording) {
+            null -> lastPhotoSavingAt = now
+            false -> lastPhotoIdleAt = now
+            true -> Unit
+        }
         if (recording && recordStartedAt == null) recordStartedAt = now - readout.captureSeconds * 1_000L
         if (!recording) recordStartedAt = null
         val elapsed = if (recording) maxOf(readout.captureSeconds, recordStartedAt?.let { ((now - it) / 1_000).toInt() } ?: 0) else 0
@@ -1327,17 +1346,53 @@ class PocketCameraSession(
         aimJob?.cancel()
         if (motion.isHeld) endGimbalStick()
 
+        val bracketMode = _panoBracketMode.value
+        val initialStatus = _status.value
+        val baseDenom = initialStatus.shutterDenom // > 0 in Manual shutter mode, 0 in Auto
+        val availableDenoms = initialStatus.availableShutterDenoms
+        val baseEvThirds = initialStatus.evComp
+
+        val shutterTable = listOf(
+            Rational(1, 8000), Rational(1, 6400), Rational(1, 5000),
+            Rational(1, 4000), Rational(1, 3200), Rational(1, 2500),
+            Rational(1, 2000), Rational(1, 1600), Rational(1, 1250),
+            Rational(1, 1000), Rational(1, 800),  Rational(1, 640),
+            Rational(1, 500),  Rational(1, 400),  Rational(1, 320),
+            Rational(1, 240),  Rational(1, 200),  Rational(1, 160),
+            Rational(1, 120),  Rational(1, 100),  Rational(1, 80),
+            Rational(1, 60),   Rational(1, 50),   Rational(1, 40),
+            Rational(1, 30),   Rational(1, 25),   Rational(1, 24),
+            Rational(1, 15),   Rational(2, 25),   Rational(1, 10), // 2/25 = 1/12.5s
+            Rational(1, 8),    Rational(4, 25),   Rational(1, 5),  // 4/25 = 1/6.25s
+            Rational(1, 3),    Rational(2, 5),    Rational(1, 2),  // 2/5  = 1/2.5s
+        )
+        val baseSeconds = if (baseDenom > 0) 1.0 / baseDenom else 0.0
+        val baseTableIdx = if (baseSeconds > 0.0) {
+            shutterTable.indices.minByOrNull {
+                abs(shutterTable[it].numerator.toDouble() / shutterTable[it].denominator - baseSeconds)
+            } ?: 0
+        } else {
+            0
+        }
+
+        fun shutterForEvOffset(evOffset: Double): Rational {
+            val stepShift = (evOffset * 3.0).toInt()
+            val targetIdx = (baseTableIdx + stepShift).coerceIn(0, shutterTable.lastIndex)
+            val ideal = shutterTable[targetIdx]
+            if (availableDenoms.isEmpty()) return ideal
+            val idealDenom = (ideal.denominator.toDouble() / ideal.numerator + 0.5).toInt()
+            val cameraDenom = availableDenoms.minByOrNull { abs(it - idealDenom) } ?: return ideal
+            return Rational(1, cameraDenom)
+        }
+
         panoJob = scope.launch {
             try {
-// Lock gimbal axes so yaw moves stay fixed relative to the handle
+                // Lock gimbal axes so yaw moves stay fixed relative to the handle
                 setGimbalMode(GimbalMode.TILT_LOCKED)
                 delay(500)
 
                 waypoints.forEachIndexed { index, target ->
                     if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
-                    val label = "Pano ${index + 1}/${waypoints.size}"
-                    _panoProgress.value = label
-                    //presentControlNote(label)
 
                     // 1. Send unclamped SET_ANGLE directly (wrapping >180 deg into [-180..180])
                     val wrappedYaw = Math.IEEEremainder(target.yawDeg, 360.0)
@@ -1366,48 +1421,122 @@ class PocketCameraSession(
                         delay(50)
                     }
 
-                    // 3. Settle motor vibrations before firing shutter
+                    // 3. Settle motor vibrations before firing shutter(s)
                     delay(250)
 
-                    // 4. Fire photo shutter directly over controls and retry up to 3 times if camera is busy
-                    suspend fun fireOnePhoto(writeBufferMs: Long): Boolean {
+                    // 4. Fire single shot (cmd 3) and wait for Notification 8208 (state 4 -> 0 idle)
+                    suspend fun fireOnePhoto(maxWaitMs: Long): Boolean {
                         lastCaptureError = 0L
+                        val sentAt = SystemClock.elapsedRealtime()
                         val sent = controls?.takePhoto() ?: false
                         if (!sent) return false
                         _mediaCaptured.tryEmit(Unit)
 
-                        val readyStart = SystemClock.elapsedRealtime()
-                        while (isActive && canSetGimbalConfiguration() &&
-                            lastCaptureError == 0L &&
-                            SystemClock.elapsedRealtime() - readyStart < writeBufferMs
-                        ) {
-                            delay(100)
+                        while (isActive && canSetGimbalConfiguration() && lastCaptureError == 0L) {
+                            val elapsed = SystemClock.elapsedRealtime() - sentAt
+                            if (elapsed >= maxWaitMs) break
+                            val sawSavingThenIdle = lastPhotoSavingAt >= sentAt && lastPhotoIdleAt > lastPhotoSavingAt
+                            val sawIdleAfter1200Ms = elapsed >= 1_200L && lastPhotoIdleAt >= sentAt + 1_000L
+                            if (sawSavingThenIdle || sawIdleAfter1200Ms) {
+                                android.util.Log.i(
+                                    "OpenInstaCine",
+                                    "Pano shot ready via 8208 after ${elapsed}ms (saving=${lastPhotoSavingAt - sentAt}ms, idle=${lastPhotoIdleAt - sentAt}ms)",
+                                )
+                                break
+                            }
+                            delay(50)
                         }
-                        return lastCaptureError == 0L
+                        if (lastCaptureError != 0L) return false
+                        delay(150)
+                        return true
                     }
 
-                    // Shots 1-6 fit in fast RAM (1.6s); Shots 7-24 write directly to storage (2.8s)
-                    val bufferMs = if (index < 6) 1_600L else 2_800L
-                    var shotSucceeded = fireOnePhoto(bufferMs)
+
+                val stops = bracketMode.evStops
+                for ((bIdx, evStop) in stops.withIndex()) {
+                    if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
+                    _panoProgress.value = if (stops.size == 1) {
+                        "Pano ${index + 1}/${waypoints.size}"
+                    } else {
+                        "Pano ${index + 1}/${waypoints.size} (${bIdx + 1}/${stops.size})"
+                    }
+
+                    var extraExposureMs = 0L
+                    if (stops.size > 1) {
+                        if (baseDenom > 0) {
+                            val bracketShutter = shutterForEvOffset(evStop)
+                            val expectedDenom = (bracketShutter.denominator.toDouble() / bracketShutter.numerator).toInt()
+                            extraExposureMs = (bracketShutter.numerator.toDouble() / bracketShutter.denominator * 1_000.0).toLong()
+                            val label = if (bracketShutter.numerator == 1) {
+                                "1/${bracketShutter.denominator}"
+                            } else {
+                                "1/${bracketShutter.denominator.toDouble() / bracketShutter.numerator}"
+                            }
+
+                            for (sAttempt in 1..3) {
+                                while (isActive && _controlBusy.value) delay(50)
+                                setControl(SettingValue.Shutter(ShutterValue.Duration(bracketShutter)), label)
+                                val confirmStart = SystemClock.elapsedRealtime()
+                                while (isActive &&
+                                    abs(_status.value.shutterDenom - expectedDenom) > 1 &&
+                                    SystemClock.elapsedRealtime() - confirmStart < 1_000
+                                ) {
+                                    delay(50)
+                                }
+                                if (abs(_status.value.shutterDenom - expectedDenom) <= 1) break
+                                delay(900) // Camera still flushing previous DNG+JPG; wait briefly and retry
+                            }
+                            delay(150)
+                        } else {
+                            setEv(baseEvThirds + (evStop * 3.0).toInt())
+                            delay(300)
+                        }
+                    }
+
+                    val shotNumber = index * stops.size + bIdx
+                    if (shotNumber == 0) delay(450) // Let ISP/storage wake up cleanly before first shot
+                    val baseBufferMs = when {
+                        stops.size > 1 && shotNumber >= 35 -> 4_900L // Prevent thermal-throttling retries late in run
+                        stops.size > 1 -> 4_300L
+                        shotNumber < 6 -> 1_600L
+                        else -> 2_800L
+                    }
+                    val totalBufferMs = baseBufferMs + extraExposureMs
+
+                    var shotSucceeded = fireOnePhoto(totalBufferMs)
                     var attempt = 1
                     while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
                         presentControlNote("Buffer busy — retry $attempt for shot ${index + 1}...")
-                        delay(3_200)
-                        //presentControlNote("Retrying shot ${index + 1}...")
-                        shotSucceeded = fireOnePhoto(3_000L)
+                        delay(3_400)
+                        presentControlNote("Retrying shot ${index + 1}...")
+                        shotSucceeded = fireOnePhoto(3_400L + extraExposureMs)
                         attempt++
                     }
                 }
-                // Return gimbal to home position (0° pitch, 0° yaw) after Shot 24 completes
-                delay(300)
-                controls?.gimbalSetAngle(0.0, 0.0)
-                presentControlNote("Panorama complete (24 shots)")
-            } finally {
-                _panoProgress.value = null
-                panoJob = null
             }
+
+            // Return gimbal to home position (0° pitch, 0° yaw) after final shot completes
+            delay(300)
+            controls?.gimbalSetAngle(0.0, 0.0)
+
+            val totalShots = waypoints.size * bracketMode.evStops.size
+            presentControlNote("Panorama complete ($totalShots shots)")
+        } finally {
+            if (bracketMode.evStops.size > 1) {
+                if (baseDenom > 0) {
+                    setControl(
+                        SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
+                        "1/$baseDenom",
+                    )
+                } else {
+                    setEv(baseEvThirds)
+                }
+            }
+            _panoProgress.value = null
+            panoJob = null
         }
     }
+}
 
     // Focus and Deep Track.
     /** Last feed tap (elapsed ms, x, y) for the Deep Track double tap. */

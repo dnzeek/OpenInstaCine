@@ -143,6 +143,7 @@ fun LiveViewScreen(model: AppModel) {
         // Go live, its status, notices and warnings under the timecode block (top right); they
         // step aside while the zoom ruler is open.
         val panoProgress by session.panoProgress.collectAsState()
+        val panoBracketMode by session.panoBracketMode.collectAsState()
         if (session.hasGimbal && (status.isPhoto || panoProgress != null)) {
             val feedTopDp = geometry.pictureContent.y.dp
             val buttonTopDp = (feedTopDp - 48.dp).coerceAtLeast(52.dp)
@@ -152,10 +153,32 @@ fun LiveViewScreen(model: AppModel) {
                     .padding(top = buttonTopDp),
                 contentAlignment = androidx.compose.ui.Alignment.TopCenter,
             ) {
-                androidx.compose.material3.FilledTonalButton(
-                    onClick = { session.runPanoGrid() },
+                androidx.compose.foundation.layout.Row(
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
-                    androidx.compose.material3.Text(panoProgress ?: "24-Shot Pano")
+                    androidx.compose.material3.FilledTonalButton(
+                        onClick = { session.runPanoGrid() },
+                    ) {
+                        androidx.compose.material3.Text(panoProgress ?: "24-Shot Pano")
+                    }
+                    if (panoProgress == null) {
+                        com.opencapture.openinstacine.monitor.session.PocketCameraSession.PanoBracketMode.entries.forEach { mode ->
+                            if (panoBracketMode == mode) {
+                                androidx.compose.material3.FilledTonalButton(
+                                    onClick = { session.setPanoBracketMode(mode) },
+                                ) {
+                                    androidx.compose.material3.Text(mode.label)
+                                }
+                            } else {
+                                androidx.compose.material3.OutlinedButton(
+                                    onClick = { session.setPanoBracketMode(mode) },
+                                ) {
+                                    androidx.compose.material3.Text(mode.label)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

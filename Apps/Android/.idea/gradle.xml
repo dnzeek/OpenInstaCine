@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="GradleMigrationSettings" migrationVersion="1" />
+  <component name="GradleSettings">
+    <option name="linkedExternalProjectsSettings">
+      <GradleProjectSettings>
+        <compositeConfiguration>
+          <compositeBuild compositeDefinitionSource="SCRIPT">
+            <builds>
+              <build path="$PROJECT_DIR$/../../../OpenCine/Android/build-logic" name="opencine-build-logic">
+                <projects>
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/build-logic" />
+                </projects>
+              </build>
+              <build path="$PROJECT_DIR$/../../../OpenCine/Android" name="opencine-android">
+                <projects>
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/app-ui-testing" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/appkit" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/appkit-native" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/appkit-sentry" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/camera-controls" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/camera-vocabulary" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/core" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/decoder" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/dji" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/frameio" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/gyro" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/insta360-luna" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/insta360-shell" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/media" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/media3" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/monitor-ui" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/multicam" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/native-runtime" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/nikon" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/nikon-wire" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/platform" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/relay" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/relay-runtime" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/streaming" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/system-hints-testing" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/vulkan" />
+                  <project path="$PROJECT_DIR$/../../../OpenCine/Android/watch-runtime" />
+                </projects>
+              </build>
+            </builds>
+          </compositeBuild>
+        </compositeConfiguration>
+        <option name="testRunner" value="CHOOSE_PER_TEST" />
+        <option name="externalProjectPath" value="$PROJECT_DIR$" />
+        <option name="modules">
+          <set>
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/app-ui-testing" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/appkit" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/appkit-native" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/appkit-sentry" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/build-logic" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/camera-controls" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/camera-vocabulary" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/core" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/decoder" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/dji" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/frameio" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/gyro" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/insta360-luna" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/insta360-shell" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/media" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/media3" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/monitor-ui" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/multicam" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/native-runtime" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/nikon" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/nikon-wire" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/platform" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/relay" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/relay-runtime" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/streaming" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/system-hints-testing" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/vulkan" />
+            <option value="$PROJECT_DIR$/../../../OpenCine/Android/watch-runtime" />
+            <option value="$PROJECT_DIR$" />
+            <option value="$PROJECT_DIR$/app" />
+            <option value="$PROJECT_DIR$/monitor" />
+          </set>
+        </option>
+      </GradleProjectSettings>
+    </option>
+  </component>
+</project>
