@@ -267,7 +267,8 @@ class PocketCameraSession(
     }
     private var panoJob: Job? = null
     @Volatile private var lastCaptureError: Long = 0L
-    @Volatile private var lastPhotoSavingAt: Long = 0L
+    private val photoCompletedSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var photoSavingSeen: Boolean = false
     @Volatile private var lastPhotoIdleAt: Long = 0L
     private val _panoProgress = MutableStateFlow<String?>(null)
     val panoProgress: StateFlow<String?> = _panoProgress.asStateFlow()
@@ -524,8 +525,25 @@ class PocketCameraSession(
             scope.launch { link.readout.collect(::applyReadout) }
             scope.launch { link.trackFrames.collect { frame -> if (acceptsTrackFrame(frame)) tracking.ingest(frame) } }
             scope.launch { link.notices.collect(::applyNotice) }
-            // Re-apply every second: the REC timer ticks and settled pins fall back to the camera's value.
-            scope.launch { while (isActive) { delay(1_000); applyReadout(lastReadout) } }
+            // Re-apply every second only while recording video so the REC timer ticks without re-triggering idle photo transitions.
+            scope.launch {
+                while (isActive) {
+                    delay(1_000)
+                    if (lastReadout.recording == true) applyReadout(lastReadout, fromTicker = true)
+                }
+            }
+        }
+        (backend as? com.opencapture.opencine.insta360.luna.LunaBackend)?.let { luna ->
+            scope.launch {
+                luna.captureStates.collect { state ->
+                    if (state == 4L) {
+                        photoSavingSeen = true
+                    } else if (state == 0L && photoSavingSeen) {
+                        photoSavingSeen = false
+                        photoCompletedSeq.incrementAndGet()
+                    }
+                }
+            }
         }
         scope.launch {
             backend.connected.collect { value ->
@@ -868,7 +886,7 @@ class PocketCameraSession(
     }
 
     // Status mapping (Luna readout to the shared CameraStatus), iOS `applyDeviceStatus`/`applySettings`/`applyCapture`.
-    private fun applyReadout(readout: CameraReadout) {
+    private fun applyReadout(readout: CameraReadout, fromTicker: Boolean = false) {
         lastReadout = readout
         _nativeFormats.value = readout.recordFormats
         if (nativeFormatPin?.value?.expected?.let { it !in readout.recordFormats } == true) nativeFormatPin = null
@@ -894,10 +912,16 @@ class PocketCameraSession(
         // ISO, shutter, WB and recording itself come from the shared control model; the readout keeps the REC timer.
         next = projectControls(next)
         val recording = readout.recording == true
-        when (readout.recording) {
-            null -> lastPhotoSavingAt = now
-            false -> lastPhotoIdleAt = now
-            true -> Unit
+        if (!fromTicker) {
+            when (readout.recording) {
+                null -> photoSavingSeen = true
+                false -> {
+                    photoSavingSeen = false
+                    lastPhotoIdleAt = now
+                    photoCompletedSeq.incrementAndGet()
+                }
+                true -> Unit
+            }
         }
         if (recording && recordStartedAt == null) recordStartedAt = now - readout.captureSeconds * 1_000L
         if (!recording) recordStartedAt = null
@@ -1365,6 +1389,7 @@ class PocketCameraSession(
             Rational(1, 15),   Rational(2, 25),   Rational(1, 10), // 2/25 = 1/12.5s
             Rational(1, 8),    Rational(4, 25),   Rational(1, 5),  // 4/25 = 1/6.25s
             Rational(1, 3),    Rational(2, 5),    Rational(1, 2),  // 2/5  = 1/2.5s
+            Rational(1, 1),    Rational(2, 1),
         )
         val baseSeconds = if (baseDenom > 0) 1.0 / baseDenom else 0.0
         val baseTableIdx = if (baseSeconds > 0.0) {
@@ -1387,6 +1412,9 @@ class PocketCameraSession(
 
         panoJob = scope.launch {
             try {
+                // Stop 100ms background GET_ANGLE polling so TCP 6666 stays quiet while shooting & saving RAWs
+                anglePollJob?.cancel()
+
                 // Lock gimbal axes so yaw moves stay fixed relative to the handle
                 setGimbalMode(GimbalMode.TILT_LOCKED)
                 delay(500)
@@ -1402,141 +1430,161 @@ class PocketCameraSession(
                         controls?.gimbalSetAngle(target.pitchDeg, wrappedYaw)
                     }
 
-                    // 2. Wait until GET_ANGLE confirms arrival for 2 consecutive polls
+                    // 2. Poll GET_ANGLE directly only while slewing until arrival is confirmed twice
                     val maxTravelMs = if (index == 0) 4_000L else 2_500L
                     val started = SystemClock.elapsedRealtime()
                     var consecutiveHits = 0
                     while (isActive && canSetGimbalConfiguration() && !motion.isHeld) {
                         val elapsed = SystemClock.elapsedRealtime() - started
                         if (elapsed > maxTravelMs) break
-                        val reading = gimbalAngle
-                        if (elapsed > 400 && reading != null && reading.second > started + 300 &&
-                            LunaMotionService.hasReached(reading.first, target)
+                        val currentAngle = motion.readAngle()
+                        if (currentAngle != null) gimbalAngle = currentAngle to SystemClock.elapsedRealtime()
+                        if (elapsed > 300 && currentAngle != null &&
+                            LunaMotionService.hasReached(currentAngle, target)
                         ) {
                             consecutiveHits++
                             if (consecutiveHits >= 2) break
                         } else {
                             consecutiveHits = 0
                         }
-                        delay(50)
+                        delay(80)
                     }
 
                     // 3. Settle motor vibrations before firing shutter(s)
                     delay(250)
 
-                    // 4. Fire single shot (cmd 3) and wait for Notification 8208 (state 4 -> 0 idle)
+                    // 4. Fire single shot (cmd 3) and wait strictly for 8208 state 4 -> 0 (or cmd 3 reply >= 1.5s)
                     suspend fun fireOnePhoto(maxWaitMs: Long): Boolean {
                         lastCaptureError = 0L
+                        photoSavingSeen = false
+                        val seqBefore = photoCompletedSeq.get()
                         val sentAt = SystemClock.elapsedRealtime()
-                        val sent = controls?.takePhoto() ?: false
+
+                        val sent = withTimeoutOrNull(2_500L) { controls?.takePhoto() } ?: false
+                        val takePhotoMs = SystemClock.elapsedRealtime() - sentAt
+//                        Log.w("OpenInstaCine", "Pano shot #${index + 1} takePhoto sent=$sent (${takePhotoMs}ms)")
                         if (!sent) return false
-                        _mediaCaptured.tryEmit(Unit)
+
+                        if (photoCompletedSeq.get() > seqBefore || (takePhotoMs >= 1_500L && lastReadout.recording == false)) {
+                            delay(380)
+//                            Log.w("OpenInstaCine", "Pano shot #${index + 1} saved in ${SystemClock.elapsedRealtime() - sentAt}ms (cmd3=${takePhotoMs}ms)")
+                            return true
+                        }
 
                         while (isActive && canSetGimbalConfiguration() && lastCaptureError == 0L) {
                             val elapsed = SystemClock.elapsedRealtime() - sentAt
-                            if (elapsed >= maxWaitMs) break
-                            val sawSavingThenIdle = lastPhotoSavingAt >= sentAt && lastPhotoIdleAt > lastPhotoSavingAt
-                            val sawIdleAfter1200Ms = elapsed >= 1_200L && lastPhotoIdleAt >= sentAt + 1_000L
-                            if (sawSavingThenIdle || sawIdleAfter1200Ms) {
-                                android.util.Log.i(
-                                    "OpenInstaCine",
-                                    "Pano shot ready via 8208 after ${elapsed}ms (saving=${lastPhotoSavingAt - sentAt}ms, idle=${lastPhotoIdleAt - sentAt}ms)",
-                                )
+                            if (photoCompletedSeq.get() > seqBefore) {
+                                break
+                            }
+                            if (elapsed >= maxWaitMs) {
+//                                Log.w("OpenInstaCine", "Pano shot #${index + 1} timed out waiting for 8208 idle after ${elapsed}ms")
                                 break
                             }
                             delay(50)
                         }
                         if (lastCaptureError != 0L) return false
-                        delay(150)
+                        delay(380)
+//                        Log.w("OpenInstaCine", "Pano shot #${index + 1} saved in ${SystemClock.elapsedRealtime() - sentAt}ms (8208)")
                         return true
                     }
 
-
-                val stops = bracketMode.evStops
-                for ((bIdx, evStop) in stops.withIndex()) {
-                    if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
-                    _panoProgress.value = if (stops.size == 1) {
-                        "Pano ${index + 1}/${waypoints.size}"
-                    } else {
-                        "Pano ${index + 1}/${waypoints.size} (${bIdx + 1}/${stops.size})"
-                    }
-
-                    var extraExposureMs = 0L
-                    if (stops.size > 1) {
-                        if (baseDenom > 0) {
-                            val bracketShutter = shutterForEvOffset(evStop)
-                            val expectedDenom = (bracketShutter.denominator.toDouble() / bracketShutter.numerator).toInt()
-                            extraExposureMs = (bracketShutter.numerator.toDouble() / bracketShutter.denominator * 1_000.0).toLong()
-                            val label = if (bracketShutter.numerator == 1) {
-                                "1/${bracketShutter.denominator}"
-                            } else {
-                                "1/${bracketShutter.denominator.toDouble() / bracketShutter.numerator}"
-                            }
-
-                            for (sAttempt in 1..3) {
-                                while (isActive && _controlBusy.value) delay(50)
-                                setControl(SettingValue.Shutter(ShutterValue.Duration(bracketShutter)), label)
-                                val confirmStart = SystemClock.elapsedRealtime()
-                                while (isActive &&
-                                    abs(_status.value.shutterDenom - expectedDenom) > 1 &&
-                                    SystemClock.elapsedRealtime() - confirmStart < 1_000
-                                ) {
-                                    delay(50)
-                                }
-                                if (abs(_status.value.shutterDenom - expectedDenom) <= 1) break
-                                delay(900) // Camera still flushing previous DNG+JPG; wait briefly and retry
-                            }
-                            delay(150)
+                    val stops = bracketMode.evStops
+                    for ((bIdx, evStop) in stops.withIndex()) {
+                        if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
+                        _panoProgress.value = if (stops.size == 1) {
+                            "Pano ${index + 1}/${waypoints.size}"
                         } else {
-                            setEv(baseEvThirds + (evStop * 3.0).toInt())
-                            delay(300)
+                            "Pano ${index + 1}/${waypoints.size} (${bIdx + 1}/${stops.size})"
+                        }
+
+                        var extraExposureMs = 0L
+                        if (stops.size > 1) {
+                            val relativeEvOffset = evStop - stops.first()
+                            val isFirstShotAtBase = (bIdx == 0)
+                            if (baseDenom > 0) {
+                                val bracketShutter = shutterForEvOffset(relativeEvOffset)
+                                val expectedDenom = (bracketShutter.denominator.toDouble() / bracketShutter.numerator).toInt()
+                                extraExposureMs = (bracketShutter.numerator.toDouble() / bracketShutter.denominator * 1_000.0).toLong()
+
+                                val alreadyPreStaged = (isFirstShotAtBase && index > 0)
+                                if (!isFirstShotAtBase) {
+                                    val label = when {
+                                        bracketShutter.denominator == 1 -> "${bracketShutter.numerator}s"
+                                        bracketShutter.numerator == 1 -> "1/${bracketShutter.denominator}"
+                                        else -> "1/${(bracketShutter.denominator.toDouble() / bracketShutter.numerator).roundToInt()}"
+                                    }
+                                    setControl(SettingValue.Shutter(ShutterValue.Duration(bracketShutter)), label)
+                                }
+                                if (!isFirstShotAtBase || alreadyPreStaged) {
+                                    val confirmStart = SystemClock.elapsedRealtime()
+                                    while (isActive && SystemClock.elapsedRealtime() - confirmStart < 250L) {
+                                        val pendingEmpty = control.state.value.pending.isEmpty()
+                                        val denomMatched = abs(_status.value.shutterDenom - expectedDenom) <= 1
+                                        if (denomMatched || (pendingEmpty && SystemClock.elapsedRealtime() - confirmStart >= 80L)) {
+                                            break
+                                        }
+                                        delay(25)
+                                    }
+                                }
+                            } else if (!isFirstShotAtBase || _status.value.evComp != baseEvThirds) {
+                                setEv(baseEvThirds + (relativeEvOffset * 3.0).toInt())
+                                delay(200)
+                            }
+                        }
+
+                        val shotNumber = index * stops.size + bIdx
+                        if (shotNumber == 0) delay(300)
+                        val totalTimeoutMs = 12_000L + extraExposureMs
+
+                        var shotSucceeded = fireOnePhoto(totalTimeoutMs)
+                        var attempt = 1
+                        while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
+                            presentControlNote("Buffer busy — retry $attempt for shot ${index + 1}...")
+                            delay(2_000)
+                            presentControlNote("Retrying shot ${index + 1}...")
+                            shotSucceeded = fireOnePhoto(totalTimeoutMs)
+                            attempt++
                         }
                     }
 
-                    val shotNumber = index * stops.size + bIdx
-                    if (shotNumber == 0) delay(450) // Let ISP/storage wake up cleanly before first shot
-                    val baseBufferMs = when {
-                        stops.size > 1 && shotNumber >= 35 -> 4_900L // Prevent thermal-throttling retries late in run
-                        stops.size > 1 -> 4_300L
-                        shotNumber < 6 -> 1_600L
-                        else -> 2_800L
-                    }
-                    val totalBufferMs = baseBufferMs + extraExposureMs
-
-                    var shotSucceeded = fireOnePhoto(totalBufferMs)
-                    var attempt = 1
-                    while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
-                        presentControlNote("Buffer busy — retry $attempt for shot ${index + 1}...")
-                        delay(3_400)
-                        presentControlNote("Retrying shot ${index + 1}...")
-                        shotSucceeded = fireOnePhoto(3_400L + extraExposureMs)
-                        attempt++
+                    // Pre-stage the user's starting (-2EV / -4EV) exposure while the gimbal slews to the next waypoint
+                    if (stops.size > 1 && index < waypoints.lastIndex) {
+                        if (baseDenom > 0) {
+                            setControl(
+                                SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
+                                "1/$baseDenom",
+                            )
+                        } else {
+                            setEv(baseEvThirds)
+                        }
                     }
                 }
-            }
 
-            // Return gimbal to home position (0° pitch, 0° yaw) after final shot completes
-            delay(300)
-            controls?.gimbalSetAngle(0.0, 0.0)
+                // Notify media observers once after all shots finish, then return gimbal home
+                _mediaCaptured.tryEmit(Unit)
+                delay(300)
+                controls?.gimbalSetAngle(0.0, 0.0)
 
-            val totalShots = waypoints.size * bracketMode.evStops.size
-            presentControlNote("Panorama complete ($totalShots shots)")
-        } finally {
-            if (bracketMode.evStops.size > 1) {
-                if (baseDenom > 0) {
-                    setControl(
-                        SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
-                        "1/$baseDenom",
-                    )
-                } else {
-                    setEv(baseEvThirds)
+                val totalShots = waypoints.size * bracketMode.evStops.size
+                presentControlNote("Panorama complete ($totalShots shots)")
+            } finally {
+                if (bracketMode.evStops.size > 1) {
+                    if (baseDenom > 0) {
+                        setControl(
+                            SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
+                            "1/$baseDenom",
+                        )
+                    } else {
+                        setEv(baseEvThirds)
+                    }
                 }
+                _panoProgress.value = null
+                panoJob = null
+                startGimbalAnglePoll()
             }
-            _panoProgress.value = null
-            panoJob = null
         }
     }
-}
+
 
     // Focus and Deep Track.
     /** Last feed tap (elapsed ms, x, y) for the Deep Track double tap. */
@@ -1572,6 +1620,8 @@ class PocketCameraSession(
             is CameraNotice.Tracking -> if (tracking.ingest(notice) && !tracking.snapshot.active) trackingRequest = null
             is CameraNotice.CaptureStopped -> {
                 lastCaptureError = notice.errorCode
+                photoSavingSeen = false
+                photoCompletedSeq.incrementAndGet()
                 if (notice.errorCode != 0L) presentControlNote("Recording stopped by the camera (code ${notice.errorCode}).")
                 _mediaCaptured.tryEmit(Unit)
             }
