@@ -146,38 +146,44 @@ fun LiveViewScreen(model: AppModel) {
         val panoBracketMode by session.panoBracketMode.collectAsState()
         if (session.hasGimbal && (status.isPhoto || panoProgress != null)) {
             val feedTopDp = geometry.pictureContent.y.dp
-            val buttonTopDp = (feedTopDp - 48.dp).coerceAtLeast(52.dp)
+            val stackHeightDp = if (panoProgress == null) 96.dp else 48.dp
+            val buttonTopDp = (feedTopDp - stackHeightDp).coerceAtLeast(52.dp)
             androidx.compose.foundation.layout.Box(
                 modifier = androidx.compose.ui.Modifier
                     .fillMaxSize()
                     .padding(top = buttonTopDp),
                 contentAlignment = androidx.compose.ui.Alignment.TopCenter,
             ) {
-                androidx.compose.foundation.layout.Row(
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
-                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                androidx.compose.foundation.layout.Column(
+                    horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp),
                 ) {
+                    if (panoProgress == null) {
+                        androidx.compose.foundation.layout.Row(
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        ) {
+                            com.opencapture.openinstacine.monitor.session.PocketCameraSession.PanoBracketMode.entries.forEach { mode ->
+                                if (panoBracketMode == mode) {
+                                    androidx.compose.material3.FilledTonalButton(
+                                        onClick = { session.setPanoBracketMode(mode) },
+                                    ) {
+                                        androidx.compose.material3.Text(mode.label)
+                                    }
+                                } else {
+                                    androidx.compose.material3.OutlinedButton(
+                                        onClick = { session.setPanoBracketMode(mode) },
+                                    ) {
+                                        androidx.compose.material3.Text(mode.label)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     androidx.compose.material3.FilledTonalButton(
                         onClick = { session.runPanoGrid() },
                     ) {
                         androidx.compose.material3.Text(panoProgress ?: "24-Shot Pano")
-                    }
-                    if (panoProgress == null) {
-                        com.opencapture.openinstacine.monitor.session.PocketCameraSession.PanoBracketMode.entries.forEach { mode ->
-                            if (panoBracketMode == mode) {
-                                androidx.compose.material3.FilledTonalButton(
-                                    onClick = { session.setPanoBracketMode(mode) },
-                                ) {
-                                    androidx.compose.material3.Text(mode.label)
-                                }
-                            } else {
-                                androidx.compose.material3.OutlinedButton(
-                                    onClick = { session.setPanoBracketMode(mode) },
-                                ) {
-                                    androidx.compose.material3.Text(mode.label)
-                                }
-                            }
-                        }
                     }
                 }
             }

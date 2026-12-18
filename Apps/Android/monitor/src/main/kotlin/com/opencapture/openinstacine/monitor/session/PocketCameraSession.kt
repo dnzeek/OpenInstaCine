@@ -272,6 +272,7 @@ class PocketCameraSession(
     @Volatile private var lastPhotoIdleAt: Long = 0L
     private val _panoProgress = MutableStateFlow<String?>(null)
     val panoProgress: StateFlow<String?> = _panoProgress.asStateFlow()
+    @Volatile private var panoMessageSticky = false
     enum class PanoBracketMode(val label: String, val evStops: List<Double>) {
         SINGLE("Single", listOf(0.0)),
         AEB_3("AEB 3", listOf(-2.0, 0.0, 2.0)),
@@ -1170,7 +1171,7 @@ class PocketCameraSession(
         }
     }
     private fun stopGimbalAngle() {
-        cancelProgrammedMove(); aimJob?.cancel(); panoJob?.cancel(); _panoProgress?.value = null
+        cancelProgrammedMove(); aimJob?.cancel(); panoJob?.cancel(); _panoProgress?.value = null; panoMessageSticky = false
         anglePollJob?.cancel(); anglePollJob = null; gimbalAngle = null
     }
     private fun sendGimbalAngle(target: GimbalWaypoint) {
@@ -1330,13 +1331,27 @@ class PocketCameraSession(
     fun cancelPanoGrid() {
         panoJob?.cancel()
         panoJob = null
+        panoMessageSticky = false
         _panoProgress.value = null
     }
 
     fun runPanoGrid() {
         if (panoJob?.isActive == true) {
-            cancelPanoGrid()
-            presentControlNote("Panorama cancelled")
+            panoJob?.cancel()
+            panoJob = null
+            panoMessageSticky = true
+            _panoProgress.value = "Panorama cancelled"
+            return
+        }
+        if (panoMessageSticky) {
+            val wasCancelled = _panoProgress.value == "Panorama cancelled"
+            panoMessageSticky = false
+            _panoProgress.value = null
+            if (wasCancelled && canSetGimbalConfiguration()) {
+                scope.launch {
+                    controls?.gimbalSetAngle(0.0, 0.0)
+                }
+            }
             return
         }
         if (!canSetGimbalConfiguration()) return
@@ -1410,10 +1425,20 @@ class PocketCameraSession(
             return Rational(1, cameraDenom)
         }
 
+        val lunaBackend = backend as? com.opencapture.opencine.insta360.luna.LunaBackend
+        val previousPhotoAspect = lunaBackend?.currentPhotoAspectRatio
+        val previousPhotoRes = lunaBackend?.currentPhotoResolution
         panoJob = scope.launch {
             try {
                 // Stop 100ms background GET_ANGLE polling so TCP 6666 stays quiet while shooting & saving RAWs
                 anglePollJob?.cancel()
+
+                // Switch to 4:3 (preserving UHD vs STD) for the panorama only
+                val isStdOnly = (previousPhotoRes == 29L || previousPhotoRes == 34L || previousPhotoRes == 54L || previousPhotoRes == 56L)
+                if (previousPhotoRes != 33L && previousPhotoRes != 34L) {
+                    lunaBackend?.setPhotoResolution4x3(uhd = !isStdOnly)
+                    delay(300)
+                }
 
                 // Lock gimbal axes so yaw moves stay fixed relative to the handle
                 setGimbalMode(GimbalMode.TILT_LOCKED)
@@ -1566,19 +1591,25 @@ class PocketCameraSession(
                 controls?.gimbalSetAngle(0.0, 0.0)
 
                 val totalShots = waypoints.size * bracketMode.evStops.size
-                presentControlNote("Panorama complete ($totalShots shots)")
+                panoMessageSticky = true
+                _panoProgress.value = "Complete ($totalShots shots)"
             } finally {
-                if (bracketMode.evStops.size > 1) {
-                    if (baseDenom > 0) {
-                        setControl(
-                            SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
-                            "1/$baseDenom",
-                        )
-                    } else {
-                        setEv(baseEvThirds)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if (bracketMode.evStops.size > 1) {
+                        if (baseDenom > 0) {
+                            setControl(
+                                SettingValue.Shutter(ShutterValue.Duration(Rational(1, baseDenom))),
+                                "1/$baseDenom",
+                            )
+                        } else {
+                            setEv(baseEvThirds)
+                        }
+                    }
+                    if (previousPhotoRes != null && previousPhotoRes != 33L && previousPhotoRes != 34L) {
+                        lunaBackend?.restorePhotoResolution(previousPhotoRes, previousPhotoAspect)
                     }
                 }
-                _panoProgress.value = null
+                if (!panoMessageSticky) _panoProgress.value = null
                 panoJob = null
                 startGimbalAnglePoll()
             }
