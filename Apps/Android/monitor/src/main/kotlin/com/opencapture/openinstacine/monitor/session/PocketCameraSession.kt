@@ -272,6 +272,8 @@ class PocketCameraSession(
     @Volatile private var lastPhotoIdleAt: Long = 0L
     private val _panoProgress = MutableStateFlow<String?>(null)
     val panoProgress: StateFlow<String?> = _panoProgress.asStateFlow()
+    private val _isPanoLivePaused = MutableStateFlow(false)
+    val isPanoLivePaused: StateFlow<Boolean> = _isPanoLivePaused.asStateFlow()
     @Volatile private var panoMessageSticky = false
     enum class PanoBracketMode(val label: String, val evStops: List<Double>) {
         SINGLE("Single", listOf(0.0)),
@@ -1344,10 +1346,10 @@ class PocketCameraSession(
             return
         }
         if (panoMessageSticky) {
-            val wasCancelled = _panoProgress.value == "Panorama cancelled"
+            val shouldReturnHome = _panoProgress.value != null && !_panoProgress.value!!.startsWith("Complete")
             panoMessageSticky = false
             _panoProgress.value = null
-            if (wasCancelled && canSetGimbalConfiguration()) {
+            if (shouldReturnHome && canSetGimbalConfiguration()) {
                 scope.launch {
                     controls?.gimbalSetAngle(0.0, 0.0)
                 }
@@ -1404,7 +1406,8 @@ class PocketCameraSession(
             Rational(1, 15),   Rational(2, 25),   Rational(1, 10), // 2/25 = 1/12.5s
             Rational(1, 8),    Rational(4, 25),   Rational(1, 5),  // 4/25 = 1/6.25s
             Rational(1, 3),    Rational(2, 5),    Rational(1, 2),  // 2/5  = 1/2.5s
-            Rational(1, 1),    Rational(2, 1),
+            Rational(3, 5),    Rational(4, 5),    Rational(1, 1),  // 3/5 = 1/1.67s, 4/5 = 1/1.25s
+            Rational(2, 1),
         )
         val baseSeconds = if (baseDenom > 0) 1.0 / baseDenom else 0.0
         val baseTableIdx = if (baseSeconds > 0.0) {
@@ -1430,8 +1433,10 @@ class PocketCameraSession(
         val previousPhotoRes = lunaBackend?.currentPhotoResolution
         panoJob = scope.launch {
             try {
-                // Stop 100ms background GET_ANGLE polling so TCP 6666 stays quiet while shooting & saving RAWs
+                // Stop 100ms background GET_ANGLE polling and pause live video stream to reduce camera heat during capture
                 anglePollJob?.cancel()
+                lunaBackend?.pauseLive()
+                _isPanoLivePaused.value = true
 
                 // Switch to 4:3 (preserving UHD vs STD) for the panorama only
                 val isStdOnly = (previousPhotoRes == 29L || previousPhotoRes == 34L || previousPhotoRes == 54L || previousPhotoRes == 56L)
@@ -1542,13 +1547,13 @@ class PocketCameraSession(
                                 }
                                 if (!isFirstShotAtBase || alreadyPreStaged) {
                                     val confirmStart = SystemClock.elapsedRealtime()
-                                    while (isActive && SystemClock.elapsedRealtime() - confirmStart < 250L) {
+                                    while (isActive && SystemClock.elapsedRealtime() - confirmStart < 1_000L) {
+                                        val denomMatched = expectedDenom <= 5 || abs(_status.value.shutterDenom - expectedDenom) <= 1
                                         val pendingEmpty = control.state.value.pending.isEmpty()
-                                        val denomMatched = abs(_status.value.shutterDenom - expectedDenom) <= 1
-                                        if (denomMatched || (pendingEmpty && SystemClock.elapsedRealtime() - confirmStart >= 80L)) {
+                                        if (denomMatched && pendingEmpty) {
                                             break
                                         }
-                                        delay(25)
+                                        delay(20)
                                     }
                                 }
                             } else if (!isFirstShotAtBase || _status.value.evComp != baseEvThirds) {
@@ -1561,14 +1566,37 @@ class PocketCameraSession(
                         if (shotNumber == 0) delay(300)
                         val totalTimeoutMs = 12_000L + extraExposureMs
 
+                        fun captureErrorReason(code: Long): String = when (code) {
+                            0L -> "Buffer busy"
+                            1L -> "Camera overheating (code 1)"
+                            2L -> "Storage full (code 2)"
+                            3L -> "Slow storage write (code 3)"
+                            4L -> "Low battery (code 4)"
+                            5L -> "No storage card (code 5)"
+                            else -> "Camera error (code $code)"
+                        }
+
                         var shotSucceeded = fireOnePhoto(totalTimeoutMs)
                         var attempt = 1
                         while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
-                            presentControlNote("Buffer busy — retry $attempt for shot ${index + 1}...")
+                            val code = lastCaptureError
+                            val reason = captureErrorReason(code)
+                            if (code in setOf(1L, 2L, 4L, 5L, 12L)) {
+                                panoMessageSticky = true
+                                _panoProgress.value = "$reason — stopped"
+                                return@launch
+                            }
+                            presentControlNote("$reason — retry $attempt for shot ${index + 1}...")
                             delay(2_000)
                             presentControlNote("Retrying shot ${index + 1}...")
                             shotSucceeded = fireOnePhoto(totalTimeoutMs)
                             attempt++
+                        }
+                        if (!shotSucceeded) {
+                            val reason = captureErrorReason(lastCaptureError)
+                            panoMessageSticky = true
+                            _panoProgress.value = "Shot ${index + 1} failed ($reason)"
+                            return@launch
                         }
                     }
 
@@ -1608,6 +1636,8 @@ class PocketCameraSession(
                     if (previousPhotoRes != null && previousPhotoRes != 33L && previousPhotoRes != 34L) {
                         lunaBackend?.restorePhotoResolution(previousPhotoRes, previousPhotoAspect)
                     }
+                    lunaBackend?.resumeLive()
+                    _isPanoLivePaused.value = false
                 }
                 if (!panoMessageSticky) _panoProgress.value = null
                 panoJob = null

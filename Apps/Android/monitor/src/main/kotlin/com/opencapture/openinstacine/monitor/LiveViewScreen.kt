@@ -144,7 +144,29 @@ fun LiveViewScreen(model: AppModel) {
         // step aside while the zoom ruler is open.
         val panoProgress by session.panoProgress.collectAsState()
         val panoBracketMode by session.panoBracketMode.collectAsState()
-        if (session.hasGimbal && (status.isPhoto || panoProgress != null)) {
+        val isPanoLivePaused by session.isPanoLivePaused.collectAsState()
+        if (isPanoLivePaused) {
+            val feedCenterTopDp = (geometry.pictureContent.y + geometry.pictureContent.height / 2f - 24f).dp
+            androidx.compose.foundation.layout.Box(
+                modifier = androidx.compose.ui.Modifier
+                    .fillMaxSize()
+                    .padding(top = feedCenterTopDp),
+                contentAlignment = androidx.compose.ui.Alignment.TopCenter,
+            ) {
+                androidx.compose.material3.Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    color = androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.72f),
+                ) {
+                    androidx.compose.material3.Text(
+                        text = "Live preview paused during panorama capture",
+                        color = androidx.compose.ui.graphics.Color.White,
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+                        modifier = androidx.compose.ui.Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
+        if (session.hasGimbal && (status.isPhoto || panoProgress != null) && !liveState.capturePresented && !chrome.session.zoomDialOpen && model.liveGimbalPanel == LiveGimbalPanel.NONE) {
             val feedTopDp = geometry.pictureContent.y.dp
             val stackHeightDp = if (panoProgress == null) 96.dp else 48.dp
             val buttonTopDp = (feedTopDp - stackHeightDp).coerceAtLeast(52.dp)
