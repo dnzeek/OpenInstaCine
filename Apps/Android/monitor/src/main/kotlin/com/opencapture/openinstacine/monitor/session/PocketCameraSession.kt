@@ -277,8 +277,61 @@ class PocketCameraSession(
     @Volatile private var panoMessageSticky = false
     enum class PanoBracketMode(val label: String, val evStops: List<Double>) {
         SINGLE("Single", listOf(0.0)),
-        AEB_3("AEB 3", listOf(-2.0, 0.0, 2.0)),
-        AEB_5("AEB 5", listOf(-4.0, -2.0, 0.0, 2.0, 4.0)),
+        AEB3("AEB 3", listOf(0.0, 2.0, 4.0)),
+        AEB5("AEB 5", listOf(0.0, 2.0, 4.0, 6.0, 8.0)),
+    }
+
+    private data class RecordedPanoWaypoint(
+        val pitchDeg: Double,
+        val yawDeg: Double,
+        val rollDeg: Double,
+    )
+
+    private fun savePapywizardXml(
+        waypoints: List<RecordedPanoWaypoint>,
+        bracketMode: PanoBracketMode,
+    ): String? {
+        if (waypoints.isEmpty()) return null
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+        val prefix = when (bracketMode) {
+            PanoBracketMode.SINGLE -> "pano"
+            PanoBracketMode.AEB3 -> "pano_AEB3"
+            PanoBracketMode.AEB5 -> "pano_AEB5"
+        }
+        val fileName = "${prefix}_${stamp}.xml"
+        val xml = buildString {
+            appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
+            appendLine("""<papywizard>""")
+            appendLine("""	<shoot>""")
+            for (wp in waypoints) {
+                val pitchStr = String.format(java.util.Locale.US, "%.1f", wp.pitchDeg)
+                val yawStr = String.format(java.util.Locale.US, "%.1f", wp.yawDeg)
+                val rollStr = String.format(java.util.Locale.US, "%.1f", wp.rollDeg)
+                appendLine("""		<pict bracket="1">""")
+                appendLine("""			<position pitch="$pitchStr" yaw="$yawStr" roll="$rollStr"/>""")
+                appendLine("""		</pict>""")
+            }
+            appendLine("""	</shoot>""")
+            appendLine("""</papywizard>""")
+        }
+        return runCatching {
+            val resolver = appContext.contentResolver
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/xml")
+                put(
+                    android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                    "${android.os.Environment.DIRECTORY_DOWNLOADS}/OpenInstaCine",
+                )
+            }
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(xml.toByteArray(Charsets.UTF_8))
+            } ?: return null
+            fileName
+        }.getOrNull()
     }
 
     private val _panoBracketMode = MutableStateFlow(PanoBracketMode.SINGLE)
@@ -1449,6 +1502,7 @@ class PocketCameraSession(
                 setGimbalMode(GimbalMode.TILT_LOCKED)
                 delay(500)
 
+                val recordedWaypoints = mutableListOf<RecordedPanoWaypoint>()
                 waypoints.forEachIndexed { index, target ->
                     if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
 
@@ -1464,9 +1518,14 @@ class PocketCameraSession(
                     val maxTravelMs = if (index == 0) 4_000L else 2_500L
                     val started = SystemClock.elapsedRealtime()
                     var consecutiveHits = 0
+                    var resentSetAngle = false
                     while (isActive && canSetGimbalConfiguration() && !motion.isHeld) {
                         val elapsed = SystemClock.elapsedRealtime() - started
                         if (elapsed > maxTravelMs) break
+                        if (!resentSetAngle && elapsed >= 700L && consecutiveHits == 0) {
+                            resentSetAngle = true
+                            controls?.gimbalSetAngle(target.pitchDeg, wrappedYaw)
+                        }
                         val currentAngle = motion.readAngle()
                         if (currentAngle != null) gimbalAngle = currentAngle to SystemClock.elapsedRealtime()
                         if (elapsed > 300 && currentAngle != null &&
@@ -1480,8 +1539,24 @@ class PocketCameraSession(
                         delay(80)
                     }
 
-                    // 3. Settle motor vibrations before firing shutter(s)
+                    // 3. Settle motor vibrations and record actual settled gimbal angles for Papywizard XML
                     delay(250)
+                    val settledAngle = motion.readAngle()
+                    if (settledAngle != null) {
+                        gimbalAngle = settledAngle to SystemClock.elapsedRealtime()
+                    }
+                    val recordedPitch = settledAngle?.pitch ?: target.pitchDeg
+                    val rawYaw = settledAngle?.yaw ?: target.yawDeg
+                    val recordedYaw = if (rawYaw < -58.5) rawYaw + 360.0 else rawYaw
+                    val recordedRoll = (levelReading.mode(SystemClock.elapsedRealtime() / 1_000.0, viewFlip = false)
+                            as? com.opencapture.opencine.motion.LevelMode.Gauges)?.rollDeg ?: 0.0
+                    recordedWaypoints.add(
+                        RecordedPanoWaypoint(
+                            pitchDeg = recordedPitch,
+                            yawDeg = recordedYaw,
+                            rollDeg = recordedRoll,
+                        )
+                    )
 
                     // 4. Fire single shot (cmd 3) and wait strictly for 8208 state 4 -> 0 (or cmd 3 reply >= 1.5s)
                     suspend fun fireOnePhoto(maxWaitMs: Long): Boolean {
@@ -1507,14 +1582,12 @@ class PocketCameraSession(
                                 break
                             }
                             if (elapsed >= maxWaitMs) {
-//                                Log.w("OpenInstaCine", "Pano shot #${index + 1} timed out waiting for 8208 idle after ${elapsed}ms")
                                 break
                             }
                             delay(50)
                         }
                         if (lastCaptureError != 0L) return false
                         delay(380)
-//                        Log.w("OpenInstaCine", "Pano shot #${index + 1} saved in ${SystemClock.elapsedRealtime() - sentAt}ms (8208)")
                         return true
                     }
 
@@ -1576,26 +1649,32 @@ class PocketCameraSession(
                             else -> "Camera error (code $code)"
                         }
 
+                        val targetLabel = if (stops.size > 1) {
+                            "exposure ${bIdx + 1}/${stops.size}"
+                        } else {
+                            "shot ${index + 1}"
+                        }
                         var shotSucceeded = fireOnePhoto(totalTimeoutMs)
                         var attempt = 1
                         while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
                             val code = lastCaptureError
                             val reason = captureErrorReason(code)
-                            if (code in setOf(1L, 2L, 4L, 5L, 12L)) {
+                            if (code in setOf(1L, 2L, 4L, 5L)) {
                                 panoMessageSticky = true
                                 _panoProgress.value = "$reason — stopped"
                                 return@launch
                             }
-                            presentControlNote("$reason — retry $attempt for shot ${index + 1}...")
-                            delay(2_000)
-                            presentControlNote("Retrying shot ${index + 1}...")
+                            val backoffMs = if (code == 12L) 3_500L * attempt else 2_000L
+                            presentControlNote("$reason — retry $attempt for $targetLabel...")
+                            delay(backoffMs)
+                            presentControlNote("Retrying $targetLabel...")
                             shotSucceeded = fireOnePhoto(totalTimeoutMs)
                             attempt++
                         }
                         if (!shotSucceeded) {
                             val reason = captureErrorReason(lastCaptureError)
                             panoMessageSticky = true
-                            _panoProgress.value = "Shot ${index + 1} failed ($reason)"
+                            _panoProgress.value = "Shot ${index + 1} ($targetLabel) failed ($reason)"
                             return@launch
                         }
                     }
@@ -1618,9 +1697,14 @@ class PocketCameraSession(
                 delay(300)
                 controls?.gimbalSetAngle(0.0, 0.0)
 
+                val xmlFile = savePapywizardXml(recordedWaypoints, bracketMode)
                 val totalShots = waypoints.size * bracketMode.evStops.size
                 panoMessageSticky = true
-                _panoProgress.value = "Complete ($totalShots shots)"
+                _panoProgress.value = if (xmlFile != null) {
+                    "Complete ($totalShots shots)\n$xmlFile"
+                } else {
+                    "Complete ($totalShots shots)"
+                }
             } finally {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                     if (bracketMode.evStops.size > 1) {

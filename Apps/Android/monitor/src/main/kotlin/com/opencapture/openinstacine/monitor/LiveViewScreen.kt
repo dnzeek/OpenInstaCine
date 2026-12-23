@@ -205,7 +205,10 @@ fun LiveViewScreen(model: AppModel) {
                     androidx.compose.material3.FilledTonalButton(
                         onClick = { session.runPanoGrid() },
                     ) {
-                        androidx.compose.material3.Text(panoProgress ?: "24-Shot Pano")
+                        androidx.compose.material3.Text(
+                            text = panoProgress ?: "24-Shot Pano",
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        )
                     }
                 }
             }
