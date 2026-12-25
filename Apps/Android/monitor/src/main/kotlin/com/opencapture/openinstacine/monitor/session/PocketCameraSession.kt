@@ -334,6 +334,71 @@ class PocketCameraSession(
         }.getOrNull()
     }
 
+    private fun publicThermalFile(): java.io.File {
+        val dir = java.io.File(
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+            "OpenInstaCine",
+        )
+        return java.io.File(dir, "pano_thermal_state.txt")
+    }
+
+    private fun internalThermalFile(): java.io.File =
+        java.io.File(appContext.filesDir, "pano_thermal_state.txt")
+
+    private fun loadThermalCooldownMs(): Long {
+        val pubFile = publicThermalFile()
+        val intFile = internalThermalFile()
+        // If user deleted the visible file in Downloads/OpenInstaCine, honor that reset!
+        if (!pubFile.exists() && intFile.exists()) {
+            runCatching { intFile.delete() }
+            return 0L
+        }
+        val text = runCatching {
+            when {
+                pubFile.exists() && pubFile.canRead() -> pubFile.readText(Charsets.UTF_8)
+                intFile.exists() -> intFile.readText(Charsets.UTF_8)
+                else -> null
+            }
+        }.getOrNull() ?: return 0L
+
+        val map = text.lines()
+            .mapNotNull { line ->
+                val idx = line.indexOf('=')
+                if (idx <= 0) null else line.substring(0, idx).trim() to line.substring(idx + 1).trim()
+            }
+            .toMap()
+        val savedCooldownMs = map["cooldownMs"]?.toLongOrNull() ?: return 0L
+        val savedAtMs = map["updatedAtMs"]?.toLongOrNull() ?: return 0L
+        if (savedCooldownMs <= 0L) return 0L
+
+        val elapsedMs = (System.currentTimeMillis() - savedAtMs).coerceAtLeast(0L)
+        return when {
+            elapsedMs >= 10 * 60_000L -> {
+                runCatching { pubFile.delete() }
+                runCatching { intFile.delete() }
+                0L
+            }
+            elapsedMs >= 5 * 60_000L -> (savedCooldownMs - 3_500L).coerceAtLeast(0L)
+            else -> savedCooldownMs
+        }
+    }
+
+    private fun saveThermalCooldownMs(cooldownMs: Long) {
+        val nowMs = System.currentTimeMillis()
+        val iso = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date(nowMs))
+        val content = "cooldownMs=$cooldownMs\nupdatedAtMs=$nowMs\nupdatedAt=$iso\n"
+        runCatching {
+            internalThermalFile().writeText(content, Charsets.UTF_8)
+        }
+        runCatching {
+            val pubFile = publicThermalFile()
+            pubFile.parentFile?.mkdirs()
+            if (pubFile.exists()) pubFile.delete()
+            pubFile.writeText(content, Charsets.UTF_8)
+        }
+    }
+
     private val _panoBracketMode = MutableStateFlow(PanoBracketMode.SINGLE)
     val panoBracketMode: StateFlow<PanoBracketMode> = _panoBracketMode.asStateFlow()
 
@@ -1484,6 +1549,7 @@ class PocketCameraSession(
         val lunaBackend = backend as? com.opencapture.opencine.insta360.luna.LunaBackend
         val previousPhotoAspect = lunaBackend?.currentPhotoAspectRatio
         val previousPhotoRes = lunaBackend?.currentPhotoResolution
+        var thermalCooldownMs = loadThermalCooldownMs()
         panoJob = scope.launch {
             try {
                 // Stop 100ms background GET_ANGLE polling and pause live video stream to reduce camera heat during capture
@@ -1502,6 +1568,9 @@ class PocketCameraSession(
                 setGimbalMode(GimbalMode.TILT_LOCKED)
                 delay(500)
 
+                if (thermalCooldownMs > 0L) {
+                    presentControlNote("Thermal pacing active: ${String.format(java.util.Locale.US, "%.1f", thermalCooldownMs / 1_000.0)}s cooldown")
+                }
                 val recordedWaypoints = mutableListOf<RecordedPanoWaypoint>()
                 waypoints.forEachIndexed { index, target ->
                     if (!isActive || !canSetGimbalConfiguration() || motion.isHeld) return@launch
@@ -1570,23 +1639,24 @@ class PocketCameraSession(
 //                        Log.w("OpenInstaCine", "Pano shot #${index + 1} takePhoto sent=$sent (${takePhotoMs}ms)")
                         if (!sent) return false
 
-                        if (photoCompletedSeq.get() > seqBefore || (takePhotoMs >= 1_500L && lastReadout.recording == false)) {
+                        if ((photoSavingSeen && photoCompletedSeq.get() > seqBefore) || (takePhotoMs >= 1_500L && lastReadout.recording == false)) {
                             delay(380)
-//                            Log.w("OpenInstaCine", "Pano shot #${index + 1} saved in ${SystemClock.elapsedRealtime() - sentAt}ms (cmd3=${takePhotoMs}ms)")
                             return true
                         }
 
+                        var timedOut = false
                         while (isActive && canSetGimbalConfiguration() && lastCaptureError == 0L) {
                             val elapsed = SystemClock.elapsedRealtime() - sentAt
-                            if (photoCompletedSeq.get() > seqBefore) {
+                            if (photoCompletedSeq.get() > seqBefore && (photoSavingSeen || elapsed >= 1_200L)) {
                                 break
                             }
                             if (elapsed >= maxWaitMs) {
+                                timedOut = true
                                 break
                             }
                             delay(50)
                         }
-                        if (lastCaptureError != 0L) return false
+                        if (lastCaptureError != 0L || timedOut) return false
                         delay(380)
                         return true
                     }
@@ -1656,6 +1726,7 @@ class PocketCameraSession(
                         }
                         var shotSucceeded = fireOnePhoto(totalTimeoutMs)
                         var attempt = 1
+                        var lastCode12BackoffMs = 0L
                         while (!shotSucceeded && attempt <= 3 && isActive && canSetGimbalConfiguration()) {
                             val code = lastCaptureError
                             val reason = captureErrorReason(code)
@@ -1665,6 +1736,7 @@ class PocketCameraSession(
                                 return@launch
                             }
                             val backoffMs = if (code == 12L) 3_500L * attempt else 2_000L
+                            if (code == 12L) lastCode12BackoffMs = backoffMs
                             presentControlNote("$reason — retry $attempt for $targetLabel...")
                             delay(backoffMs)
                             presentControlNote("Retrying $targetLabel...")
@@ -1676,6 +1748,13 @@ class PocketCameraSession(
                             panoMessageSticky = true
                             _panoProgress.value = "Shot ${index + 1} ($targetLabel) failed ($reason)"
                             return@launch
+                        }
+                        if (lastCode12BackoffMs > thermalCooldownMs) {
+                            thermalCooldownMs = lastCode12BackoffMs
+                            saveThermalCooldownMs(thermalCooldownMs)
+                        }
+                        if (thermalCooldownMs > 0L) {
+                            delay(thermalCooldownMs)
                         }
                     }
 
@@ -1719,6 +1798,9 @@ class PocketCameraSession(
                     }
                     if (previousPhotoRes != null && previousPhotoRes != 33L && previousPhotoRes != 34L) {
                         lunaBackend?.restorePhotoResolution(previousPhotoRes, previousPhotoAspect)
+                    }
+                    if (thermalCooldownMs > 0L) {
+                        saveThermalCooldownMs(thermalCooldownMs)
                     }
                     lunaBackend?.resumeLive()
                     _isPanoLivePaused.value = false
