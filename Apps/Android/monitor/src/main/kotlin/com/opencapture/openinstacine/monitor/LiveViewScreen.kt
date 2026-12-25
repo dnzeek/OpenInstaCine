@@ -144,6 +144,7 @@ fun LiveViewScreen(model: AppModel) {
         // step aside while the zoom ruler is open.
         val panoProgress by session.panoProgress.collectAsState()
         val panoBracketMode by session.panoBracketMode.collectAsState()
+        val panoOrderMode by session.panoOrderMode.collectAsState()
         val isPanoLivePaused by session.isPanoLivePaused.collectAsState()
         if (isPanoLivePaused) {
             val feedCenterTopDp = (geometry.pictureContent.y + geometry.pictureContent.height / 2f - 24f).dp
@@ -168,7 +169,7 @@ fun LiveViewScreen(model: AppModel) {
         }
         if (session.hasGimbal && (status.isPhoto || panoProgress != null) && !liveState.capturePresented && !chrome.session.zoomDialOpen && model.liveGimbalPanel == LiveGimbalPanel.NONE) {
             val feedTopDp = geometry.pictureContent.y.dp
-            val stackHeightDp = if (panoProgress == null) 96.dp else 48.dp
+            val stackHeightDp = if (panoProgress == null) 144.dp else 48.dp
             val buttonTopDp = (feedTopDp - stackHeightDp).coerceAtLeast(52.dp)
             androidx.compose.foundation.layout.Box(
                 modifier = androidx.compose.ui.Modifier
@@ -181,6 +182,26 @@ fun LiveViewScreen(model: AppModel) {
                     verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(4.dp),
                 ) {
                     if (panoProgress == null) {
+                        androidx.compose.foundation.layout.Row(
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                        ) {
+                            com.opencapture.openinstacine.monitor.session.PocketCameraSession.PanoOrderMode.entries.forEach { order ->
+                                if (panoOrderMode == order) {
+                                    androidx.compose.material3.FilledTonalButton(
+                                        onClick = { session.setPanoOrderMode(order) },
+                                    ) {
+                                        androidx.compose.material3.Text(order.label)
+                                    }
+                                } else {
+                                    androidx.compose.material3.OutlinedButton(
+                                        onClick = { session.setPanoOrderMode(order) },
+                                    ) {
+                                        androidx.compose.material3.Text(order.label)
+                                    }
+                                }
+                            }
+                        }
                         androidx.compose.foundation.layout.Row(
                             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
                             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
@@ -206,7 +227,7 @@ fun LiveViewScreen(model: AppModel) {
                         onClick = { session.runPanoGrid() },
                     ) {
                         androidx.compose.material3.Text(
-                            text = panoProgress ?: "24-Shot Pano",
+                            text = panoProgress ?: "26-Shot Pano",
                             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         )
                     }

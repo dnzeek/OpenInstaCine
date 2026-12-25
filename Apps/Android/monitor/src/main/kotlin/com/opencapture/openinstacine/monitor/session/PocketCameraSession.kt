@@ -281,6 +281,11 @@ class PocketCameraSession(
         AEB5("AEB 5", listOf(0.0, 2.0, 4.0, 6.0, 8.0)),
     }
 
+    enum class PanoOrderMode(val label: String) {
+        ROWS("Rows"),
+        COLUMNS("Columns"),
+    }
+
     private data class RecordedPanoWaypoint(
         val pitchDeg: Double,
         val yawDeg: Double,
@@ -290,14 +295,16 @@ class PocketCameraSession(
     private fun savePapywizardXml(
         waypoints: List<RecordedPanoWaypoint>,
         bracketMode: PanoBracketMode,
+        orderMode: PanoOrderMode,
     ): String? {
         if (waypoints.isEmpty()) return null
         val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
             .format(java.util.Date())
+        val orderTag = if (orderMode == PanoOrderMode.COLUMNS) "_cols" else "_rows"
         val prefix = when (bracketMode) {
-            PanoBracketMode.SINGLE -> "pano"
-            PanoBracketMode.AEB3 -> "pano_AEB3"
-            PanoBracketMode.AEB5 -> "pano_AEB5"
+            PanoBracketMode.SINGLE -> "pano$orderTag"
+            PanoBracketMode.AEB3 -> "pano${orderTag}_AEB3"
+            PanoBracketMode.AEB5 -> "pano${orderTag}_AEB5"
         }
         val fileName = "${prefix}_${stamp}.xml"
         val xml = buildString {
@@ -404,6 +411,13 @@ class PocketCameraSession(
 
     fun setPanoBracketMode(mode: PanoBracketMode) {
         if (panoJob?.isActive != true) _panoBracketMode.value = mode
+    }
+
+    private val _panoOrderMode = MutableStateFlow(PanoOrderMode.ROWS)
+    val panoOrderMode: StateFlow<PanoOrderMode> = _panoOrderMode.asStateFlow()
+
+    fun setPanoOrderMode(mode: PanoOrderMode) {
+        if (panoJob?.isActive != true) _panoOrderMode.value = mode
     }
     private var formatTable: Map<VideoFormat, Long> = emptyMap()
     private var lastReadout = CameraReadout()
@@ -1479,24 +1493,36 @@ class PocketCameraSession(
             return presentControlNote("Switch to Photo mode before running Panorama.")
         }
 
-        // Your exact 24-shot 5-row layout across the 292-degree physical arc [-57.0 .. +235.0]
-        val leftLimit = -57.0
-        val rightLimit = 235.0
-        val rows = listOf(
-            PanoRowSpec(pitchDeg =  72.0, shotCount = 2, leftToRight = true,  panIncrementDeg = 180.0),
-            PanoRowSpec(pitchDeg =  36.0, shotCount = 5, leftToRight = false, panIncrementDeg = 73.0),
-            PanoRowSpec(pitchDeg =   0.0, shotCount = 7, leftToRight = true,  panIncrementDeg = 48.7),
-            PanoRowSpec(pitchDeg = -36.0, shotCount = 5, leftToRight = false, panIncrementDeg = 73.0),
-            PanoRowSpec(pitchDeg = -60.0, shotCount = 5, leftToRight = true,  panIncrementDeg = 73.0),
-        )
-
-        val waypoints = buildList {
-            for (row in rows) {
-                val startYaw = if (row.leftToRight) leftLimit else rightLimit
-                val dir = if (row.leftToRight) 1.0 else -1.0
-                for (i in 0 until row.shotCount) {
-                    val yaw = (startYaw + i * row.panIncrementDeg * dir).coerceIn(leftLimit, rightLimit)
-                    add(GimbalWaypoint(yaw, row.pitchDeg, 1.0,-row.pitchDeg))
+        val orderMode = _panoOrderMode.value
+        val waypoints = if (orderMode == PanoOrderMode.ROWS) {
+            val rowLayouts = listOf(
+                72.0  to listOf(-57.0, 118.2),
+                36.0  to listOf(235.0, 176.6, 118.2, 59.8, 1.2, -57.0),
+                0.0   to listOf(-57.0, 1.2, 59.8, 118.2, 176.6, 235.0),
+                -36.0 to listOf(235.0, 176.6, 118.2, 59.8, 1.2, -57.0),
+                -60.0 to listOf(-57.0, 1.2, 59.8, 118.2, 176.6, 235.0),
+            )
+            buildList {
+                for ((pitch, yaws) in rowLayouts) {
+                    for (yaw in yaws) {
+                        add(GimbalWaypoint(yaw, pitch, 1.0, -pitch))
+                    }
+                }
+            }
+        } else {
+            val columns = listOf(
+                -57.0  to listOf(72.0, 36.0, 0.0, -36.0, -60.0),
+                1.2    to listOf(-60.0, -36.0, 0.0, 36.0),
+                59.8   to listOf(36.0, 0.0, -36.0, -60.0),
+                118.2  to listOf(-60.0, -36.0, 0.0, 36.0, 72.0),
+                176.6  to listOf(36.0, 0.0, -36.0, -60.0),
+                235.0  to listOf(-60.0, -36.0, 0.0, 36.0),
+            )
+            buildList {
+                for ((yaw, pitches) in columns) {
+                    for (pitch in pitches) {
+                        add(GimbalWaypoint(yaw, pitch, 1.0, -pitch))
+                    }
                 }
             }
         }
@@ -1776,7 +1802,7 @@ class PocketCameraSession(
                 delay(300)
                 controls?.gimbalSetAngle(0.0, 0.0)
 
-                val xmlFile = savePapywizardXml(recordedWaypoints, bracketMode)
+                val xmlFile = savePapywizardXml(recordedWaypoints, bracketMode, orderMode)
                 val totalShots = waypoints.size * bracketMode.evStops.size
                 panoMessageSticky = true
                 _panoProgress.value = if (xmlFile != null) {
