@@ -1497,10 +1497,10 @@ class PocketCameraSession(
         val waypoints = if (orderMode == PanoOrderMode.ROWS) {
             val rowLayouts = listOf(
                 72.0  to listOf(-57.0, 118.2),
-                36.0  to listOf(235.0, 176.6, 118.2, 59.8, 1.2, -57.0),
-                0.0   to listOf(-57.0, 1.2, 59.8, 118.2, 176.6, 235.0),
-                -36.0 to listOf(235.0, 176.6, 118.2, 59.8, 1.2, -57.0),
-                -60.0 to listOf(-57.0, 1.2, 59.8, 118.2, 176.6, 235.0),
+                36.0  to listOf(235.0, 176.6, 118.2, 59.8, 1.4, -57.0),
+                0.0   to listOf(-57.0, 1.4, 59.8, 118.2, 176.6, 235.0),
+                -36.0 to listOf(235.0, 176.6, 118.2, 59.8, 1.4, -57.0),
+                -60.0 to listOf(-57.0, 1.4, 59.8, 118.2, 176.6, 235.0),
             )
             buildList {
                 for ((pitch, yaws) in rowLayouts) {
@@ -1512,7 +1512,7 @@ class PocketCameraSession(
         } else {
             val columns = listOf(
                 -57.0  to listOf(72.0, 36.0, 0.0, -36.0, -60.0),
-                1.2    to listOf(-60.0, -36.0, 0.0, 36.0),
+                1.4    to listOf(-60.0, -36.0, 0.0, 36.0),
                 59.8   to listOf(36.0, 0.0, -36.0, -60.0),
                 118.2  to listOf(-60.0, -36.0, 0.0, 36.0, 72.0),
                 176.6  to listOf(36.0, 0.0, -36.0, -60.0),
